@@ -1,31 +1,47 @@
+use crate::cli::output::OutputFormat;
 use crate::config::{SaslConfig, SaslMechanism, SecurityProtocolType, TlsConfig};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
+use std::str::FromStr;
 
-/// Output format for consume command
-#[derive(ValueEnum, Clone, Debug, PartialEq)]
-pub enum OutputFormat {
-    Text,
-    Pretty,
-}
-
-/// Offset value for consume command
-#[derive(ValueEnum, Clone, Debug, PartialEq)]
-pub enum OffsetValue {
+/// Offset value for consume command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OffsetSpec {
     Earliest,
     Latest,
+    Absolute(i64),
 }
 
-impl std::fmt::Display for OffsetValue {
+impl FromStr for OffsetSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "earliest" => Ok(Self::Earliest),
+            "latest" => Ok(Self::Latest),
+            other => other
+                .parse::<i64>()
+                .ok()
+                .filter(|offset| *offset >= 0)
+                .map(Self::Absolute)
+                .ok_or_else(|| {
+                    format!("Invalid offset '{s}': expected earliest, latest, or a non-negative integer")
+                }),
+        }
+    }
+}
+
+impl std::fmt::Display for OffsetSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Earliest => write!(f, "earliest"),
             Self::Latest => write!(f, "latest"),
+            Self::Absolute(offset) => write!(f, "{offset}"),
         }
     }
 }
 
 /// Input format for produce command
-#[derive(ValueEnum, Clone, Debug, PartialEq)]
+#[derive(clap::ValueEnum, Clone, Debug, PartialEq)]
 pub enum InputFormat {
     Text,
     Json,
@@ -47,9 +63,13 @@ pub struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
+    /// Output format (consume defaults to pretty JSON)
+    #[arg(short = 'o', long, value_enum)]
+    pub output: Option<OutputFormat>,
+
     /// Security protocol
-    #[arg(long, value_enum, default_value_t = SecurityProtocolType::Plaintext)]
-    pub security_protocol: SecurityProtocolType,
+    #[arg(long, value_enum, ignore_case = true)]
+    pub security_protocol: Option<SecurityProtocolType>,
 
     #[command(flatten)]
     pub connection: Box<KafkaConnectionArgs>,
@@ -127,7 +147,7 @@ pub struct ProduceArgs {
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,
 
-    /// Input format
+    /// Input format (text: one line per record; json: one JSON object per line)
     #[arg(long, value_enum, default_value_t = InputFormat::Text)]
     pub input: InputFormat,
 }
@@ -141,19 +161,15 @@ pub struct ConsumeArgs {
     #[arg(short, long, default_value = "none")]
     pub group: String,
 
-    /// Output format
-    #[arg(short, long, value_enum, default_value_t = OutputFormat::Pretty)]
-    pub output: OutputFormat,
+    /// Offset: earliest | latest | non-negative numeric offset
+    #[arg(long, default_value_t = OffsetSpec::Latest)]
+    pub offset: OffsetSpec,
 
-    /// Offset: earliest | latest
-    #[arg(long, value_enum, default_value_t = OffsetValue::Latest)]
-    pub offset: OffsetValue,
-
-    /// Partition to consume from
+    /// Partition to consume from (only supported with --group none)
     #[arg(long)]
     pub partition: Option<i32>,
 
-    /// Filter by header (key:value)
+    /// Filter by header (key:value); can be repeated
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,
 
@@ -168,14 +184,14 @@ pub struct ConsumeArgs {
 #[derive(Args, Debug, Clone)]
 pub struct KafkaConnectionArgs {
     /// SASL mechanism
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, ignore_case = true)]
     pub sasl_mechanism: Option<SaslMechanism>,
 
     /// SASL username (or Kerberos principal for GSSAPI)
     #[arg(long)]
     pub sasl_username: Option<String>,
 
-    /// SASL password (not required for GSSAPI)
+    /// SASL password (not required for GSSAPI; falls back to KFK_SASL_PASSWORD)
     #[arg(long)]
     pub sasl_password: Option<String>,
 
@@ -219,9 +235,9 @@ pub struct KafkaConnectionArgs {
     #[arg(long)]
     pub tls_key: Option<String>,
 
-    /// Disable TLS certificate verification (insecure)
+    /// TLS server domain for SNI and certificate verification (defaults to the first broker host)
     #[arg(long)]
-    pub tls_insecure: bool,
+    pub tls_domain: Option<String>,
 }
 
 impl KafkaConnectionArgs {
@@ -229,12 +245,18 @@ impl KafkaConnectionArgs {
     ///
     /// Returns `None` unless authentication can be determined: explicitly set
     /// `sasl_mechanism`, or both `sasl_username` and `sasl_password` provided
-    /// (in which case `sasl_mechanism` defaults to `Plain`).
+    /// (in which case `sasl_mechanism` defaults to `Plain`). When
+    /// `--sasl-password` is omitted, `KFK_SASL_PASSWORD` is used if set.
     pub fn build_sasl_config(&self) -> Option<SaslConfig> {
+        let env_password = std::env::var("KFK_SASL_PASSWORD")
+            .ok()
+            .filter(|password| !password.is_empty());
         let mechanism = match self.sasl_mechanism.clone() {
             Some(m) => m,
             None => {
-                if self.sasl_username.is_some() && self.sasl_password.is_some() {
+                if self.sasl_username.is_some()
+                    && (self.sasl_password.is_some() || env_password.is_some())
+                {
                     SaslMechanism::Plain
                 } else {
                     return None;
@@ -245,7 +267,7 @@ impl KafkaConnectionArgs {
         let password = if mechanism == SaslMechanism::Gssapi {
             self.sasl_password.clone().unwrap_or_default()
         } else {
-            self.sasl_password.clone()?
+            self.sasl_password.clone().or(env_password)?
         };
         Some(SaslConfig {
             mechanism: mechanism.clone(),
@@ -260,13 +282,22 @@ impl KafkaConnectionArgs {
         })
     }
 
-    /// Build `TlsConfig` from CLI args. Returns `None` if TLS is not enabled.
+    /// Whether any TLS-related CLI option was provided.
+    pub fn has_tls_args(&self) -> bool {
+        self.tls
+            || self.tls_ca.is_some()
+            || self.tls_cert.is_some()
+            || self.tls_key.is_some()
+            || self.tls_domain.is_some()
+    }
+
+    /// Build `TlsConfig` from CLI args. Returns `None` if no TLS option is set.
     pub fn build_tls_config(&self) -> Option<TlsConfig> {
-        if !self.tls {
+        if !self.has_tls_args() {
             return None;
         }
         Some(TlsConfig {
-            insecure: self.tls_insecure,
+            domain: self.tls_domain.clone(),
             ca_file: self.tls_ca.clone(),
             cert_file: self.tls_cert.clone(),
             key_file: self.tls_key.clone(),
@@ -285,9 +316,9 @@ pub enum ConfigAction {
         #[arg(short, long)]
         brokers: String,
 
-        /// Security protocol
-        #[arg(long, value_enum, default_value_t = SecurityProtocolType::Plaintext)]
-        security_protocol: SecurityProtocolType,
+        /// Security protocol (auto-detected from SASL/TLS options when omitted)
+        #[arg(long, value_enum, ignore_case = true)]
+        security_protocol: Option<SecurityProtocolType>,
 
         #[command(flatten)]
         auth_args: Box<KafkaConnectionArgs>,
@@ -328,6 +359,10 @@ pub enum TopicAction {
         /// Replication factor
         #[arg(short, long, default_value_t = 1_i16)]
         replication_factor: i16,
+
+        /// Topic configuration (key=value or key:value)
+        #[arg(long = "config", value_parser = parse_config_entry)]
+        configs: Vec<(String, String)>,
     },
 
     /// Delete a topic
@@ -387,4 +422,38 @@ fn parse_key_val(s: &str) -> Result<(String, String), String> {
         .find(':')
         .ok_or_else(|| format!("Invalid KEY:VALUE format: {s}"))?;
     Ok((s[..pos].to_string(), s[pos + 1..].to_string()))
+}
+
+/// Parse topic config entries in `key=value` or `key:value` form.
+fn parse_config_entry(s: &str) -> Result<(String, String), String> {
+    if let Some((key, value)) = s.split_once('=') {
+        return Ok((key.to_string(), value.to_string()));
+    }
+    parse_key_val(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_offset_accepts_keywords_and_numbers() {
+        assert_eq!("earliest".parse::<OffsetSpec>().unwrap(), OffsetSpec::Earliest);
+        assert_eq!("latest".parse::<OffsetSpec>().unwrap(), OffsetSpec::Latest);
+        assert_eq!("42".parse::<OffsetSpec>().unwrap(), OffsetSpec::Absolute(42));
+        assert!("-1".parse::<OffsetSpec>().is_err());
+        assert!("abc".parse::<OffsetSpec>().is_err());
+    }
+
+    #[test]
+    fn parse_config_entry_accepts_both_separators() {
+        assert_eq!(
+            parse_config_entry("retention.ms=1000").unwrap(),
+            ("retention.ms".to_string(), "1000".to_string())
+        );
+        assert_eq!(
+            parse_config_entry("retention.ms:1000").unwrap(),
+            ("retention.ms".to_string(), "1000".to_string())
+        );
+    }
 }

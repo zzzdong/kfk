@@ -1,27 +1,24 @@
 use crate::cli::args::NodeAction;
-use crate::cli::output::{self, TableRow};
+use crate::cli::output::{self, OutputFormat, TableRow};
 use crate::client::{AdminClient, BrokerInfo, CliResult};
 
-pub async fn handle_node(action: NodeAction, admin: AdminClient) {
+pub async fn handle_node(
+    action: NodeAction,
+    admin: AdminClient,
+    format: OutputFormat,
+) -> CliResult<()> {
     match action {
-        NodeAction::Ls => list_nodes(admin).await,
+        NodeAction::Ls => list_nodes(admin, format).await,
     }
 }
 
-async fn list_nodes(admin: AdminClient) {
-    let result = list_nodes_impl(admin).await;
-    match result {
-        Ok(brokers) => {
-            output::print_items(&brokers, output::OutputFormat::Table);
-        }
-        Err(e) => output::print_err(e),
-    }
-}
-
-async fn list_nodes_impl(admin: AdminClient) -> CliResult<Vec<BrokerInfo>> {
-    let brokers = admin.list_brokers().await?;
-    admin.close().await?;
-    Ok(brokers)
+async fn list_nodes(admin: AdminClient, format: OutputFormat) -> CliResult<()> {
+    let result = admin.list_brokers().await;
+    let close_result = admin.close().await;
+    let brokers = result?;
+    close_result?;
+    output::print_items(&brokers, format);
+    Ok(())
 }
 
 impl TableRow for BrokerInfo {
@@ -30,6 +27,7 @@ impl TableRow for BrokerInfo {
             "ID".to_string(),
             "HOST".to_string(),
             "PORT".to_string(),
+            "RACK".to_string(),
             "CONTROLLER".to_string(),
         ]
     }
@@ -38,6 +36,7 @@ impl TableRow for BrokerInfo {
             self.id.to_string(),
             self.host.clone(),
             self.port.to_string(),
+            self.rack.clone().unwrap_or_default(),
             if self.is_controller { "true" } else { "" }.to_string(),
         ]
     }

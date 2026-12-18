@@ -11,11 +11,12 @@
 
 - **Cluster management** — List brokers, describe cluster metadata
 - **Topic operations** — List, describe, create, delete topics
-- **Produce messages** — Send records from stdin (text or JSON)
-- **Consume messages** — Tail messages with offset control and header filtering
+- **Produce messages** — Send records from stdin (text or JSON), with keys, headers and tombstones
+- **Consume messages** — Tail messages with offset control (including numeric offsets), header filtering and JSON output
 - **Consumer groups** — List, describe, commit offsets, delete groups
 - **Authentication** — SASL/PLAIN, SCRAM-SHA-256/512
-- **Encryption** — TLS with custom CA, client certs, and insecure mode
+- **Encryption** — TLS with custom CA, client certs, and configurable server domain
+- **Output formats** — Unified `-o/--output table|json|text` for scripting
 - **Config profiles** — Save multiple cluster configs in `~/.kfk/config.toml`
 - **Shell completions** — Generate completions for bash, zsh, fish, etc.
 
@@ -54,6 +55,10 @@ kfk --brokers localhost:9092 topics
 # Create a topic
 kfk --brokers localhost:9092 topic create my-topic -p 3 -r 1
 
+# Create a topic with topic-level configs
+kfk --brokers localhost:9092 topic create my-topic -p 3 -r 1 \
+    --config retention.ms=86400000
+
 # Describe a topic
 kfk --brokers localhost:9092 topic describe my-topic
 ```
@@ -66,6 +71,11 @@ echo "hello world" | kfk --brokers localhost:9092 produce my-topic
 
 # JSON input
 echo '{"key":"user1","message":"login event"}' | \
+  kfk --brokers localhost:9092 produce my-topic --input json
+
+# JSON input supports value/payload/message, key, partition, timestamp,
+# headers (object or [{key,value}]), and null payloads for tombstones
+echo '{"key":"user1","payload":null,"headers":{"event":"delete"}}' | \
   kfk --brokers localhost:9092 produce my-topic --input json
 
 # With explicit key
@@ -85,10 +95,22 @@ echo "important message" | \
 kfk --brokers localhost:9092 consume my-topic \
     --offset earliest --tail 10
 
+# Filter by header and print one JSON object per record
+kfk --brokers localhost:9092 consume my-topic \
+    --offset 42 --header env:prod --tail 5 -o json
+
+# Read only message values (text output)
+kfk --brokers localhost:9092 consume my-topic --group none -o text
+
 # Continuous consumption with a consumer group
 kfk --brokers localhost:9092 consume my-topic \
     --group my-consumer-group
 ```
+
+`--partition` is supported in direct mode (`--group none`); group mode
+subscribes to the whole topic. In `consume`, the default output
+(`table`) is pretty colored JSON, `json` prints compact JSON lines, and
+`text` prints only the message payload.
 
 ---
 
@@ -115,6 +137,14 @@ kfk --brokers localhost:9094 \
     consume my-topic
 ```
 
+To keep the password out of shell history, set `KFK_SASL_PASSWORD` and omit
+`--sasl-password`:
+
+```bash
+export KFK_SASL_PASSWORD='my-secret'
+kfk --brokers localhost:9094 --sasl-username user topics
+```
+
 ### TLS
 
 ```bash
@@ -134,9 +164,12 @@ kfk --brokers broker:9093 \
     --tls-key client.key \
     node ls
 
-# Insecure TLS (skip certificate verification)
-kfk --brokers broker:9093 --tls --tls-insecure node ls
+# Override the TLS server domain used for SNI/certificate verification
+# (defaults to the host portion of the first broker address)
+kfk --brokers broker:9093 --tls --tls-domain kafka.example.com node ls
 ```
+
+TLS certificate verification is always enabled; there is no insecure mode.
 
 ### SASL + TLS
 
@@ -158,10 +191,11 @@ Save frequently used cluster settings to avoid repeating flags:
 # Add a cluster config
 kfk config add-cluster prod \
     --brokers broker1:9092,broker2:9092 \
-    --security-protocol SASL_PLAINTEXT \
     --sasl-mechanism PLAIN \
     --sasl-username admin \
     --sasl-password admin-secret
+# The security protocol is auto-detected from the SASL/TLS options
+# (use --security-protocol to override).
 
 # Switch to a config
 kfk config select prod
@@ -174,6 +208,10 @@ kfk topics
 ```
 
 Configs are stored in `~/.kfk/config.toml`.
+The config directory is created with mode `0700` and the file with mode
+`0600`; writes are atomic. Explicit CLI connection flags override saved
+cluster settings. `KFK_BROKERS` is used when no `--brokers` / `--cluster` is
+given and no config file exists.
 
 ---
 
@@ -199,6 +237,7 @@ For convenience, shorthand commands are available:
 | `consume <topic>` | Consume messages |
 | `group ls` (or `groups`) | List consumer groups |
 | `group describe <id>` | Describe a consumer group |
+| `group offsets [id]` | Show committed offsets and lag |
 | `group commit <id>` | Commit/reset offset |
 | `group delete <id>` | Delete a consumer group |
 | `config list` (or `configs`) | List all configs |
@@ -214,15 +253,23 @@ For convenience, shorthand commands are available:
 | `-b, --brokers` | Broker addresses (comma separated) |
 | `-c, --cluster` | Cluster config name |
 | `-v, --verbose` | Verbose output |
+| `-o, --output` | `table` / `json` / `text` (consume defaults to pretty JSON) |
 | `--security-protocol` | `PLAINTEXT` / `SSL` / `SASL_PLAINTEXT` / `SASL_SSL` |
 | `--sasl-mechanism` | `PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` |
 | `--sasl-username` | SASL username |
-| `--sasl-password` | SASL password |
+| `--sasl-password` | SASL password (or use `KFK_SASL_PASSWORD`) |
 | `--tls` | Enable TLS |
 | `--tls-ca` | TLS CA certificate file |
 | `--tls-cert` | TLS client certificate file |
 | `--tls-key` | TLS client key file |
-| `--tls-insecure` | Skip certificate verification |
+| `--tls-domain` | TLS server domain for SNI/verification |
+
+### Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `KFK_BROKERS` | Default broker list when no config file / `--brokers` is used |
+| `KFK_SASL_PASSWORD` | SASL password fallback when `--sasl-password` is omitted |
 
 ---
 
@@ -249,7 +296,7 @@ cd kfk
 cargo build --release
 ```
 
-Minimum supported Rust version: **1.85**
+Minimum supported Rust version: **1.100**
 
 ---
 

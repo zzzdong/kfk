@@ -1,42 +1,72 @@
-use crate::cli::args::GroupAction;
-use crate::cli::output::{self, TableRow};
-use crate::client::{AdminClient, CliResult};
+use futures::StreamExt;
 use kafka_client::admin::OffsetCommitSpec;
 
-pub async fn handle_group(action: GroupAction, admin: AdminClient) {
-    let result = match action {
-        GroupAction::Ls => list_groups(admin).await,
-        GroupAction::Describe { group } => describe_group(&group, admin).await,
+use crate::cli::args::GroupAction;
+use crate::cli::output::{self, OutputFormat, TableRow};
+use crate::client::{AdminClient, CliResult, GroupMember, TopicPartition};
+
+pub async fn handle_group(
+    action: GroupAction,
+    admin: AdminClient,
+    format: OutputFormat,
+) -> CliResult<()> {
+    match action {
+        GroupAction::Ls => list_groups(admin, format).await,
+        GroupAction::Describe { group } => describe_group(&group, admin, format).await,
         GroupAction::Commit {
             group,
             topic,
             offset,
             partition,
             all_partitions,
-        } => commit_offset(&group, &topic, &offset, partition, all_partitions, admin).await,
-        GroupAction::Offsets { group, topic } => show_offsets(group, topic, admin).await,
-        GroupAction::Delete { group } => delete_group(&group, admin).await,
-    };
-
-    match result {
-        Ok(_) => {}
-        Err(e) => output::print_err(e),
+        } => {
+            commit_offset(
+                &group,
+                &topic,
+                &offset,
+                partition,
+                all_partitions,
+                admin,
+                format,
+            )
+            .await
+        }
+        GroupAction::Offsets { group, topic } => show_offsets(group, topic, admin, format).await,
+        GroupAction::Delete { group } => delete_group(&group, admin, format).await,
     }
 }
 
-async fn list_groups(admin: AdminClient) -> CliResult<()> {
-    let groups = admin.list_groups().await?;
-    admin.close().await?;
-    output::print_items(&groups, output::OutputFormat::Table);
+async fn list_groups(admin: AdminClient, format: OutputFormat) -> CliResult<()> {
+    let result = admin.list_groups().await;
+    let close_result = admin.close().await;
+    let groups = result?;
+    close_result?;
+    output::print_items(&groups, format);
     Ok(())
 }
 
-async fn describe_group(group: &str, admin: AdminClient) -> CliResult<()> {
-    let detail = admin.describe_group(group).await?;
-    admin.close().await?;
+async fn describe_group(group: &str, admin: AdminClient, format: OutputFormat) -> CliResult<()> {
+    let result = admin.describe_group(group).await;
+    let close_result = admin.close().await;
+    let detail = result?;
+    close_result?;
+
+    if format == OutputFormat::Json {
+        output::print_json(&detail);
+        return Ok(());
+    }
+
     println!("Group: {}\n", detail.group_id);
+    println!("State: {}", detail.state);
+    if let Some(coordinator) = &detail.coordinator {
+        println!(
+            "Coordinator: {}({}:{})",
+            coordinator.id, coordinator.host, coordinator.port
+        );
+    }
+    println!();
     if !detail.members.is_empty() {
-        output::print_items(&detail.members, output::OutputFormat::Table);
+        output::print_items(&detail.members, format);
     } else {
         output::print_msg("  No active members.");
     }
@@ -50,6 +80,7 @@ async fn commit_offset(
     partition: Option<i32>,
     all_partitions: bool,
     admin: AdminClient,
+    format: OutputFormat,
 ) -> CliResult<()> {
     let offset_value: i64 = match offset.to_lowercase().as_str() {
         "earliest" => -2,
@@ -57,65 +88,57 @@ async fn commit_offset(
         n => n.parse().map_err(|_| format!("Invalid offset: {n}"))?,
     };
 
-    if all_partitions {
-        let detail = admin.describe_topic(topic).await?;
-        let specs: Vec<OffsetCommitSpec> = detail
-            .partitions
-            .iter()
-            .map(|p| OffsetCommitSpec {
+    let result: CliResult<String> = async {
+        if all_partitions {
+            let detail = admin.describe_topic(topic).await?;
+            let specs: Vec<OffsetCommitSpec> = detail
+                .partitions
+                .iter()
+                .map(|p| OffsetCommitSpec {
+                    topic: topic.to_string(),
+                    partition: p.id,
+                    offset: offset_value,
+                    metadata: None,
+                })
+                .collect();
+            admin.commit_offsets(group, &specs).await?;
+            Ok(format!(
+                "Committed offset '{offset}' for group '{group}' on topic '{topic}' (all partitions)"
+            ))
+        } else if let Some(partition_id) = partition {
+            let specs = [OffsetCommitSpec {
                 topic: topic.to_string(),
-                partition: p.id,
+                partition: partition_id,
                 offset: offset_value,
                 metadata: None,
-            })
-            .collect();
-
-        admin
-            .client()
-            .admin()
-            .commit_offsets(group, &specs)
-            .await
-            .map_err(|e| format!("Failed to commit offset: {e}"))?;
-
-        output::print_ok(format!(
-            "Committed offset '{offset}' for group '{group}' on topic '{topic}' (all partitions)"
-        ));
-    } else if let Some(partition_id) = partition {
-        let specs = [OffsetCommitSpec {
-            topic: topic.to_string(),
-            partition: partition_id,
-            offset: offset_value,
-            metadata: None,
-        }];
-
-        admin
-            .client()
-            .admin()
-            .commit_offsets(group, &specs)
-            .await
-            .map_err(|e| format!("Failed to commit offset: {e}"))?;
-
-        output::print_ok(format!(
-            "Committed offset '{offset}' for group '{group}' on topic '{topic}' partition {partition_id}"
-        ));
-    } else {
-        return Err("Must specify --partition or --all-partitions".to_string());
+            }];
+            admin.commit_offsets(group, &specs).await?;
+            Ok(format!(
+                "Committed offset '{offset}' for group '{group}' on topic '{topic}' partition {partition_id}"
+            ))
+        } else {
+            Err("Must specify --partition or --all-partitions".into())
+        }
     }
-
-    admin.close().await?;
+    .await;
+    let close_result = admin.close().await;
+    let message = result?;
+    close_result?;
+    output::print_ok_format(format, message);
     Ok(())
 }
 
-async fn delete_group(group: &str, admin: AdminClient) -> CliResult<()> {
-    admin
+async fn delete_group(group: &str, admin: AdminClient, format: OutputFormat) -> CliResult<()> {
+    let result = admin
         .client()
         .admin()
         .delete_group(group)
         .await
-        .map_err(|e| format!("Failed to delete group: {e}"))?;
-
-    output::print_ok(format!("Group '{group}' deleted"));
-    admin.close().await?;
+        .map_err(|e| format!("Failed to delete group: {e}"));
+    let close_result = admin.close().await;
+    result?;
+    close_result?;
+    output::print_ok_format(format, format!("Group '{group}' deleted"));
     Ok(())
 }
 
@@ -123,31 +146,61 @@ async fn show_offsets(
     group: Option<String>,
     topic: Option<String>,
     admin: AdminClient,
+    format: OutputFormat,
 ) -> CliResult<()> {
-    let mut offsets = match group {
-        Some(ref g) => admin.fetch_group_offsets(g).await?,
-        None => {
-            let groups = admin.list_groups().await?;
-            let mut collected = Vec::new();
-            for g in groups {
-                match admin.fetch_group_offsets(&g.group_id).await {
-                    Ok(mut offs) => collected.append(&mut offs),
-                    Err(e) => eprintln!("Warning: skipping group '{}': {e}", g.group_id),
+    let result: CliResult<Vec<crate::client::GroupOffsetInfo>> = async {
+        match group {
+            Some(ref g) => admin.fetch_group_offsets(g).await,
+            None => {
+                let groups = admin.list_groups().await?;
+                let futures = groups.into_iter().map(|g| {
+                    let admin_ref = &admin;
+                    async move {
+                        (
+                            g.group_id.clone(),
+                            admin_ref.fetch_group_offsets(&g.group_id).await,
+                        )
+                    }
+                });
+                let results: Vec<_> = futures::stream::iter(futures)
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+                let mut collected = Vec::new();
+                let mut failures = Vec::new();
+                for (group_id, outcome) in results {
+                    match outcome {
+                        Ok(mut offsets) => collected.append(&mut offsets),
+                        Err(e) => failures.push(format!("{group_id}: {e}")),
+                    }
                 }
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "Failed to fetch offsets for group(s): {}",
+                        failures.join("; ")
+                    )
+                    .into());
+                }
+                Ok(collected)
             }
-            collected
         }
-    };
-    admin.close().await?;
+    }
+    .await;
+    let close_result = admin.close().await;
+    let mut offsets = result?;
+    close_result?;
 
     if let Some(t) = &topic {
         offsets.retain(|o| &o.topic == t);
     }
 
-    offsets
-        .sort_by(|a, b| (&a.group, &a.topic, a.partition).cmp(&(&b.group, &b.topic, b.partition)));
+    offsets.sort_by(|a, b| (&a.group, &a.topic, a.partition).cmp(&(&b.group, &b.topic, b.partition)));
 
     if offsets.is_empty() {
+        if format == OutputFormat::Json {
+            output::print_items(&offsets, format);
+            return Ok(());
+        }
         let group_desc = group
             .map(|g| format!(" for group '{g}'"))
             .unwrap_or_else(|| " for any group".to_string());
@@ -158,8 +211,29 @@ async fn show_offsets(
         return Ok(());
     }
 
-    output::print_items(&offsets, output::OutputFormat::Table);
+    output::print_items(&offsets, format);
     Ok(())
+}
+
+fn format_assignment(assignment: &[TopicPartition]) -> String {
+    if assignment.is_empty() {
+        return "-".to_string();
+    }
+    assignment
+        .iter()
+        .map(|tp| {
+            format!(
+                "{}[{}]",
+                tp.topic,
+                tp.partitions
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl TableRow for crate::client::GroupInfo {
@@ -168,6 +242,7 @@ impl TableRow for crate::client::GroupInfo {
             "GROUP ID".to_string(),
             "PROTOCOL".to_string(),
             "STATE".to_string(),
+            "MEMBERS".to_string(),
         ]
     }
     fn row(&self) -> Vec<String> {
@@ -175,16 +250,18 @@ impl TableRow for crate::client::GroupInfo {
             self.group_id.clone(),
             self.protocol.clone(),
             self.state.clone(),
+            self.members.to_string(),
         ]
     }
 }
 
-impl TableRow for crate::client::GroupMember {
+impl TableRow for GroupMember {
     fn headers(&self) -> Vec<String> {
         vec![
             "MEMBER ID".to_string(),
             "CLIENT ID".to_string(),
             "CLIENT HOST".to_string(),
+            "ASSIGNMENT".to_string(),
         ]
     }
     fn row(&self) -> Vec<String> {
@@ -192,6 +269,7 @@ impl TableRow for crate::client::GroupMember {
             self.member_id.clone(),
             self.client_id.clone(),
             self.client_host.clone(),
+            format_assignment(&self.assignment),
         ]
     }
 }

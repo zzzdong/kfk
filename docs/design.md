@@ -28,7 +28,7 @@
 │  (对 kafka_client 的封装，提供 CLI 友好的 API)        │
 ├─────────────────────────────────────────────────────┤
 │              kafka_client (外部依赖)                 │
-│  KafkaClient │ Producer │ Consumer │ ClusterClient   │
+│     Client   │ Producer │ Consumer │ AdminClient     │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -61,14 +61,15 @@
 ### 4.1 命令树
 
 ```
-kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose]
+kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose] [-o/--output <FORMAT>]
 ├── config                      # 集群配置管理
 │   ├── add-cluster <NAME>      #   添加集群
 │   │   --brokers <BROKERS>
-│   │   --tls                   #   启用 TLS
+│   │   --security-protocol     #   不指定时根据 SASL/TLS 参数自动推断
+│   │   --tls                   #   启用 TLS（--tls-domain 可覆盖校验域名）
 │   │   --sasl-mechanism        #   SASL 机制 (PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512)
 │   │   --sasl-username
-│   │   --sasl-password
+│   │   --sasl-password         #   也可通过 KFK_SASL_PASSWORD 提供
 │   ├── remove-cluster <NAME>   #   删除集群
 │   ├── select-cluster <NAME>   #   切换当前集群
 │   └── list (默认)              #   列出所有集群
@@ -82,7 +83,7 @@ kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose]
 │   ├── create <TOPIC>          #   创建主题
 │   │   --partitions            #   分区数（默认 1）
 │   │   --replication-factor    #   副本因子（默认 1）
-│   │   --config <K=V>          #   主题配置
+│   │   --config <K=V>          #   主题配置（可重复，支持 K=V 或 K:V）
 │   └── delete <TOPIC>          #   删除主题
 │
 ├── produce                     # 生产消息
@@ -94,9 +95,8 @@ kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose]
 │
 ├── consume                     # 消费消息
 │   [--group <GROUP>]
-│   [--output <FORMAT>]         #   输出格式：text | pretty
 │   [--offset <earliest|latest|N>]
-│   [--partition <PARTITION>]
+│   [--partition <PARTITION>]   #   仅 --group none（直接分配）模式支持
 │   [--header <K:V>]            #   按 header 过滤
 │   [--tail <N>]                #   消费 N 条后退出
 │   <TOPIC>
@@ -104,7 +104,7 @@ kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose]
 ├── group                       # 消费者组管理
 │   ├── ls (默认)                #   列出所有消费者组
 │   ├── describe <GROUP>        #   描述消费者组详情
-│   │   --topic <TOPIC>         #   按主题过滤
+│   ├── offsets [GROUP]         #   查看提交偏移与 lag（可按 --topic 过滤）
 │   ├── commit <GROUP>          #   提交/重置偏移
 │   │   -t/--topic <TOPIC>
 │   │   --offset <earliest|latest|N>
@@ -125,6 +125,7 @@ kfk [--brokers <BROKERS>] [--cluster <CLUSTER>] [--verbose]
 | `--brokers` | `-b` | 指定 broker 地址列表（覆盖配置文件） |
 | `--cluster` | `-c` | 临时切换当前集群 |
 | `--verbose` | `-v` | 输出调试日志 |
+| `--output` | `-o` | 输出格式：`table` / `json` / `text` |
 
 ---
 
@@ -155,18 +156,26 @@ brokers = ["kafka-1:9092", "kafka-2:9092"]
 security_protocol = "SSL"
 
 [clusters.remote.tls]
-insecure = false
+domain = "kafka.example.com"
 ca_file = "/etc/kafka/ca.pem"
 cert_file = "/etc/kafka/client.pem"
 key_file = "/etc/kafka/client-key.pem"
 ```
 
+配置文件权限为 `0600`，所在目录 `~/.kfk` 权限为 `0700`，写入采用
+临时文件 + rename 的原子方式。TLS 证书校验始终开启；`domain` 未设置时
+从第一个 broker 地址推导，也可通过 `--tls-domain` 覆盖。
+
 ### 5.3 配置加载优先级
 
-1. 命令行参数 `--brokers` / `--cluster`（最高）
-2. 配置文件中的 `current_cluster`
-3. 环境变量 `KFK_BROKERS`
+1. 命令行参数 `--brokers` / `--cluster`（最高；显式连接参数覆盖配置中的对应字段）
+2. 配置文件中的 `current_cluster`（存在配置文件时）
+3. 环境变量 `KFK_BROKERS`（无配置文件且未指定 `--brokers` / `--cluster` 时）
 4. 默认 `127.0.0.1:9092`
+
+`--security-protocol` 未显式指定时，会根据 SASL/TLS 参数自动升级为
+`SASL_PLAINTEXT` / `SSL` / `SASL_SSL`。SASL 密码可通过
+`KFK_SASL_PASSWORD` 提供，避免出现在命令行参数和 shell history 中。
 
 ---
 
@@ -180,35 +189,42 @@ key_file = "/etc/kafka/client-key.pem"
 pub struct ClientFactory;
 
 impl ClientFactory {
-    /// 根据集群配置创建 KafkaClient
-    pub async fn create(config: &ClusterConfig) -> Result<KafkaClient>;
+    /// 根据集群配置创建 Client
+    pub async fn create(config: &ClusterConfig) -> Result<Client>;
 
     /// 根据集群配置和分组 ID 创建 Consumer
-    pub async fn create_consumer(client: &KafkaClient, group_id: &str, offset: AutoOffsetReset) -> Result<Consumer>;
-
-    /// 根据集群配置创建 Producer
-    pub async fn create_producer(client: &KafkaClient) -> Result<Producer>;
+    pub async fn create_consumer(client: &Client, group_id: &str, offset: AutoOffsetReset) -> Result<Consumer>;
 }
 ```
+
+Producer 配置统一由 `AdminClient::create_producer` 提供。
 
 ### 6.2 AdminClient 封装
 
 ```rust
 pub struct AdminClient {
-    cluster: Arc<ClusterClient>,
+    client: Client,
+    config: ClusterConfig,
 }
 
 impl AdminClient {
     pub async fn list_topics(&self) -> Result<Vec<TopicInfo>>;
     pub async fn describe_topic(&self, name: &str) -> Result<TopicDetail>;
-    pub async fn create_topic(&self, req: CreateTopicsRequest) -> Result<()>;
+    pub async fn create_topic(&self, name: &str, partitions: i32, rf: i16, configs: &[(String, String)]) -> Result<()>;
     pub async fn delete_topic(&self, name: &str) -> Result<()>;
     pub async fn list_brokers(&self) -> Result<Vec<BrokerInfo>>;
     pub async fn list_groups(&self) -> Result<Vec<GroupInfo>>;
     pub async fn describe_group(&self, group_id: &str) -> Result<GroupDetail>;
-    pub async fn commit_offset(&self, req: OffsetCommitRequest) -> Result<()>;
+    pub async fn fetch_group_offsets(&self, group_id: &str) -> Result<Vec<GroupOffsetInfo>>;
+    pub async fn commit_offsets(&self, group_id: &str, specs: &[OffsetCommitSpec]) -> Result<Vec<OffsetCommitResult>>;
 }
 ```
+
+Admin 操作优先复用 `kafka_client::admin::AdminClient` 的高层 API
+（`list_topics` / `describe_topics` / `describe_configs` / `list_groups` /
+`describe_groups` / `commit_offsets` / `fetch_group_offsets`），并显式检查
+每资源结果中的错误码与错误列表（`GroupList.errors`、`GroupOffsets.errors`、
+`OffsetCommitResult.error_code` 等），不再把部分失败显示为成功。
 
 ---
 
@@ -220,9 +236,11 @@ impl AdminClient {
 stdin → kfk produce → Producer.send() → kafka_client → Kafka Broker
 ```
 
-- 从标准输入逐行读取消息
+- 使用异步 stdin 逐行读取消息
 - 支持 `--key`、`--header`、`--partition` 参数
-- 批量发送后调用 `flush()` 确保投递
+- `--input json` 支持每行一个 JSON 对象（value/payload/message、key、
+  partition、timestamp、headers、null tombstone）
+- 分批调用 `send_batch()` 并 `flush()`，逐条检查投递结果，有失败时返回非零
 - 输出发送结果（分区、偏移）
 
 ### 7.2 消息消费
@@ -231,16 +249,17 @@ stdin → kfk produce → Producer.send() → kafka_client → Kafka Broker
 Kafka Broker → kafka_client → Consumer.poll() → stdout
 ```
 
-- 订阅指定主题
+- 订阅指定主题（直接模式按分区 assign）
 - 轮询消息并格式输出
-- 支持指定分区、偏移起始位置
+- 支持指定分区、起始偏移（earliest/latest/数字）和 header 过滤
 - 支持 `--tail N` 消费 N 条后自动退出
+- 统一清理路径：先 `consumer.close()` 再关闭 client；错误向上传播
 
 ### 7.3 管理操作
 
 ```
-kfk topic create → AdminClient → ClusterClient.send_to_any_broker(CreateTopicsRequest)
-kfk topic ls → AdminClient → ClusterClient.refresh_metadata → MetadataCache.get_all_topics()
+kfk topic create → AdminClient → kafka_client::admin::AdminClient.create_topic (controller 路由与 NOT_CONTROLLER 重试)
+kfk topic ls → AdminClient → kafka_client::admin::AdminClient.list_topics (过滤内部 topic)
 ```
 
 ---
@@ -312,7 +331,7 @@ pub struct TopicInfo {
 pub struct TopicDetail {
     pub name: String,
     pub partitions: Vec<PartitionInfo>,
-    pub configs: HashMap<String, String>,
+    pub configs: Vec<TopicConfig>,
 }
 
 pub struct PartitionInfo {
@@ -341,7 +360,7 @@ pub struct GroupInfo {
 pub struct GroupDetail {
     pub group_id: String,
     pub state: String,
-    pub coordinator: BrokerInfo,
+    pub coordinator: Option<BrokerInfo>,
     pub members: Vec<GroupMember>,
 }
 
@@ -388,7 +407,12 @@ $ kfk topic describe example-topic
   └──────┴────────┴──────────┴─────┘
 ```
 
-### 10.2 JSON 输出（`--output json`）
+### 10.2 JSON 输出（全局 `-o/--output json`）
+
+所有管理命令的列表 / 描述类 DTO 都支持 `--output json`；空列表输出 `[]`。
+consume 的 `--output json` 每行输出一个紧凑 JSON 对象（便于脚本处理），
+`--output table`（默认）输出带语法着色的 pretty JSON，`--output text`
+仅输出消息 payload。consume 的状态提示在 JSON 模式下写入 stderr。
 
 ```json
 {
@@ -404,8 +428,9 @@ $ kfk topic describe example-topic
 
 ### 10.3 消费输出格式
 
-- `text` — 默认，仅打印消息 value
-- `pretty` — 格式化 JSON 输出，带语法着色
+- `table`（默认）— 带语法着色的 pretty JSON 对象
+- `json` — 每行一个紧凑 JSON 对象，字段包含 topic/partition/offset/timestamp/key/payload/headers
+- `text` — 仅打印消息 payload（tombstone 为空行）
 
 ---
 
@@ -418,7 +443,7 @@ pub enum CliError {
     Connection(String),
 
     #[error("Kafka error: {0}")]
-    Kafka(#[from] KafkaError),
+    Kafka(#[from] kafka_client::KafkaError),
 
     #[error("Config error: {0}")]
     Config(String),
@@ -459,12 +484,13 @@ pub enum CliError {
 
 ```toml
 [dependencies]
-kafka_client = { path = "../kafka_client" }
+kafka_client = { version = "0.11.0" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-comfy-table = "7"
+toml = "1.1"
+comfy-table = "8"
+futures = "0.3"
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 tracing = "0.1"

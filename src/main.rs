@@ -5,11 +5,22 @@ mod config;
 
 use clap::Parser;
 use cli::args::{Cli, Commands, ConfigAction, GroupAction, NodeAction, TopicAction};
-use client::{AdminClient, create_client};
+use cli::output::OutputFormat;
+use client::{AdminClient, CliError, CliResult, create_client};
 use config::resolve_cluster;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            cli::output::print_err(&error);
+            std::process::ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+async fn run() -> CliResult<()> {
     let cli = Cli::parse();
 
     // Initialize logging based on verbosity level
@@ -27,19 +38,21 @@ async fn main() {
         }
     }
 
+    let format = cli.output.unwrap_or(OutputFormat::Table);
+
     // Dispatch commands, some don't need a cluster connection
     match &cli.command {
         Commands::Config { action } => {
-            commands::config::handle_config(action.clone()).await;
-            return;
+            commands::config::handle_config(action.clone(), format).await?;
+            return Ok(());
         }
         Commands::Configs => {
-            commands::config::handle_config(ConfigAction::List).await;
-            return;
+            commands::config::handle_config(ConfigAction::List, format).await?;
+            return Ok(());
         }
         Commands::Completion { shell } | Commands::Completions { shell } => {
             generate_completion(*shell);
-            return;
+            return Ok(());
         }
         _ => {} // fall through to connect
     }
@@ -49,19 +62,13 @@ async fn main() {
         cli.cluster.as_deref(),
         cli.brokers.as_deref(),
         &cli.connection,
-        &cli.security_protocol,
+        cli.security_protocol.as_ref(),
     )
-    .unwrap_or_else(|e| {
-        eprintln!("ERROR: {e}");
-        std::process::exit(1);
-    });
+    .map_err(CliError::config)?;
 
-    let client = create_client(&cluster_cfg).await.unwrap_or_else(|e| {
-        eprintln!("ERROR: {e}");
-        std::process::exit(1);
-    });
+    let client = create_client(&cluster_cfg).await?;
+    let admin = AdminClient::new(client, cluster_cfg);
 
-    let admin = AdminClient::new(client);
     match cli.command {
         Commands::Config { .. }
         | Commands::Configs
@@ -69,15 +76,28 @@ async fn main() {
         | Commands::Completions { .. } => {
             unreachable!()
         }
-        Commands::Node { action } => commands::node::handle_node(action, admin).await,
-        Commands::Nodes => commands::node::handle_node(NodeAction::Ls, admin).await,
-        Commands::Topic { action } => commands::topic::handle_topic(action, admin).await,
-        Commands::Topics => commands::topic::handle_topic(TopicAction::Ls, admin).await,
-        Commands::Produce(args) => commands::produce::handle_produce(args, admin).await,
-        Commands::Consume(args) => commands::consume::handle_consume(args, admin).await,
-        Commands::Group { action } => commands::group::handle_group(action, admin).await,
-        Commands::Groups => commands::group::handle_group(GroupAction::Ls, admin).await,
+        Commands::Node { action } => commands::node::handle_node(action, admin, format).await?,
+        Commands::Nodes => commands::node::handle_node(NodeAction::Ls, admin, format).await?,
+        Commands::Topic { action } => {
+            commands::topic::handle_topic(action, admin, format).await?
+        }
+        Commands::Topics => {
+            commands::topic::handle_topic(TopicAction::Ls, admin, format).await?
+        }
+        Commands::Produce(args) => {
+            commands::produce::handle_produce(args, admin, format).await?
+        }
+        Commands::Consume(args) => {
+            commands::consume::handle_consume(args, admin, format).await?
+        }
+        Commands::Group { action } => {
+            commands::group::handle_group(action, admin, format).await?
+        }
+        Commands::Groups => {
+            commands::group::handle_group(GroupAction::Ls, admin, format).await?
+        }
     }
+    Ok(())
 }
 
 fn generate_completion(shell: clap_complete::Shell) {

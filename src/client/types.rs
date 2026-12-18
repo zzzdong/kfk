@@ -13,7 +13,13 @@ pub struct TopicInfo {
 pub struct TopicDetail {
     pub name: String,
     pub partitions: Vec<PartitionInfo>,
-    pub configs: Vec<(String, String)>,
+    pub configs: Vec<TopicConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopicConfig {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

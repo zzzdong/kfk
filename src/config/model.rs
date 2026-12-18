@@ -39,12 +39,16 @@ pub struct ClusterConfig {
 pub enum SecurityProtocolType {
     #[default]
     #[serde(rename = "PLAINTEXT")]
+    #[value(name = "plaintext", alias = "PLAINTEXT")]
     Plaintext,
     #[serde(rename = "SSL")]
+    #[value(name = "ssl", alias = "SSL")]
     Ssl,
     #[serde(rename = "SASL_PLAINTEXT")]
+    #[value(name = "sasl-plaintext", alias = "SASL_PLAINTEXT", alias = "sasl_plaintext")]
     SaslPlaintext,
     #[serde(rename = "SASL_SSL")]
+    #[value(name = "sasl-ssl", alias = "SASL_SSL", alias = "sasl_ssl")]
     SaslSsl,
 }
 
@@ -87,10 +91,14 @@ pub struct SaslConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, clap::ValueEnum)]
 #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
 pub enum SaslMechanism {
+    #[value(name = "plain", alias = "PLAIN")]
     Plain,
+    #[value(name = "scram-sha-256", alias = "scram-sha256")]
     ScramSha256,
+    #[value(name = "scram-sha-512", alias = "scram-sha512")]
     ScramSha512,
     /// SASL/GSSAPI (Kerberos) authentication
+    #[value(name = "gssapi", alias = "GSSAPI")]
     Gssapi,
 }
 
@@ -107,8 +115,11 @@ impl std::fmt::Display for SaslMechanism {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct TlsConfig {
+    /// Explicit TLS server domain used for SNI and certificate verification.
+    ///
+    /// When unset, kfk derives the domain from the first broker address.
     #[serde(default)]
-    pub insecure: bool,
+    pub domain: Option<String>,
     pub ca_file: Option<String>,
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
